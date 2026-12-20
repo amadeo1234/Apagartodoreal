@@ -1,0 +1,241 @@
+name: Compilar app
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Crear proyecto
+        run: |
+          mkdir -p ApagarTodo && cd ApagarTodo
+          mkdir -p $(dirname app/build.gradle)
+          cat > app/build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+          android {
+              namespace 'com.apagartodo'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.apagartodo"
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = '17' }
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.TRANSMIT_IR" />
+              <uses-feature android:name="android.hardware.consumerir" android:required="true" />
+              <application
+                  android:label="Apagar todo"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/apagartodo/IrCodes.kt)
+          cat > app/src/main/java/com/apagartodo/IrCodes.kt <<'EOF_FILE'
+          package com.apagartodo
+
+          /** Señal IR: frecuencia portadora + patrón de tiempos en microsegundos (marca, espacio, marca...). */
+          class IrSignal(val name: String, val freq: Int, val pattern: IntArray)
+
+          object IrCodes {
+
+              // ---- Protocolo NEC (LG y genéricos) ----
+              private fun nec(name: String, addr: Int, cmd: Int): IrSignal {
+                  val bytes = intArrayOf(addr, addr.inv() and 0xFF, cmd, cmd.inv() and 0xFF)
+                  return IrSignal(name, 38000, pulseDistance(9000, 4500, bytes))
+              }
+
+              // ---- Samsung32: igual que NEC pero con cabecera 4500/4500 y dirección repetida ----
+              private fun samsung(name: String, addr: Int, cmd: Int): IrSignal {
+                  val bytes = intArrayOf(addr, addr, cmd, cmd.inv() and 0xFF)
+                  return IrSignal(name, 38000, pulseDistance(4500, 4500, bytes))
+              }
+
+              private fun pulseDistance(hMark: Int, hSpace: Int, bytes: IntArray): IntArray {
+                  val p = ArrayList<Int>()
+                  p += hMark; p += hSpace
+                  for (b in bytes) for (i in 0..7) {          // LSB primero
+                      p += 560
+                      p += if ((b shr i) and 1 == 1) 1690 else 560
+                  }
+                  p += 560                                     // bit de parada
+                  return p.toIntArray()
+              }
+
+              // ---- Sony SIRC (12 bits), 40 kHz ----
+              private fun sony(name: String, addr: Int, cmd: Int): IrSignal {
+                  val p = ArrayList<Int>()
+                  val frame = ArrayList<Int>()
+                  frame += 2400; frame += 600
+                  val data = (cmd and 0x7F) or ((addr and 0x1F) shl 7)
+                  for (i in 0 until 12) {
+                      frame += if ((data shr i) and 1 == 1) 1200 else 600
+                      frame += 600
+                  }
+                  val total = frame.sum()
+                  // Sony exige 3 repeticiones, una cada 45 ms
+                  repeat(3) {
+                      p.addAll(frame)
+                      p[p.size - 1] = p.last() + (45000 - total)
+                  }
+                  return IrSignal(name, 40000, p.toIntArray())
+              }
+
+              // ---- Philips RC5, 36 kHz (Manchester) ----
+              private fun rc5(name: String, addr: Int, cmd: Int, toggle: Int): IrSignal {
+                  val bits = ArrayList<Int>()
+                  bits += 1; bits += 1; bits += toggle
+                  for (i in 4 downTo 0) bits += (addr shr i) and 1
+                  for (i in 5 downTo 0) bits += (cmd shr i) and 1
+                  // cada bit = 2 medios bits: 1 -> (espacio, marca), 0 -> (marca, espacio)
+                  val levels = ArrayList<Boolean>()
+                  for (b in bits) { if (b == 1) { levels += false; levels += true } else { levels += true; levels += false } }
+                  // la secuencia debe empezar con marca
+                  var start = 0
+                  if (!levels[0]) start = 1
+                  val p = ArrayList<Int>()
+                  var cur = levels[start]; var len = 0
+                  for (i in start until levels.size) {
+                      if (levels[i] == cur) len += 889 else { p += len; cur = levels[i]; len = 889 }
+                  }
+                  if (cur) p += len   // termina en marca
+                  return IrSignal(name, 36000, p.toIntArray())
+              }
+
+              /**
+               * Lista de señales de "apagado". Se envían todas seguidas.
+               * Para añadir un modelo, agrega una línea con el protocolo y su dirección/comando.
+               */
+              val powerOff: List<IrSignal> = listOf(
+                  samsung("Samsung", 0x07, 0x02),
+                  nec("LG", 0x04, 0x08),
+                  sony("Sony TV", 0x01, 0x15),
+                  rc5("Philips (toggle 0)", 0x00, 0x0C, 0),
+                  rc5("Philips (toggle 1)", 0x00, 0x0C, 1),
+              )
+          }
+          EOF_FILE
+          mkdir -p $(dirname app/src/main/java/com/apagartodo/MainActivity.kt)
+          cat > app/src/main/java/com/apagartodo/MainActivity.kt <<'EOF_FILE'
+          package com.apagartodo
+
+          import android.app.Activity
+          import android.content.Context
+          import android.graphics.Color
+          import android.hardware.ConsumerIrManager
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              private var sending = false
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  val ir = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+
+                  val status = TextView(this).apply {
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      setPadding(48, 32, 48, 0)
+                      text = when {
+                          ir == null || !ir.hasIrEmitter() -> "Este móvil no tiene emisor infrarrojo."
+                          else -> "Apunta la parte superior del móvil al aparato y pulsa el botón."
+                      }
+                  }
+
+                  val button = Button(this).apply {
+                      text = "APAGAR TODO"
+                      textSize = 28f
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor("#D32F2F"))
+                      isEnabled = ir?.hasIrEmitter() == true
+                      setOnClickListener {
+                          if (sending || ir == null) return@setOnClickListener
+                          sending = true
+                          isEnabled = false
+                          status.text = "Enviando..."
+                          Thread {
+                              // Se manda toda la lista dos veces para mayor fiabilidad
+                              repeat(2) {
+                                  for (s in IrCodes.powerOff) {
+                                      try { ir.transmit(s.freq, s.pattern) } catch (_: Exception) {}
+                                      Thread.sleep(250)
+                                  }
+                              }
+                              runOnUiThread {
+                                  status.text = "Hecho. Si no se apagó, vuelve a pulsar más cerca."
+                                  isEnabled = true
+                                  sending = false
+                              }
+                          }.start()
+                      }
+                  }
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER
+                      setPadding(48, 48, 48, 48)
+                      addView(button, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(status, LinearLayout.LayoutParams(-1, -2))
+                  }
+                  setContentView(root)
+              }
+          }
+          EOF_FILE
+          mkdir -p $(dirname build.gradle)
+          cat > build.gradle <<'EOF_FILE'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+              id 'org.jetbrains.kotlin.android' version '1.9.24' apply false
+          }
+          EOF_FILE
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF_FILE
+          mkdir -p $(dirname settings.gradle)
+          cat > settings.gradle <<'EOF_FILE'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "ApagarTodo"
+          include ':app'
+          EOF_FILE
+      - name: Compilar
+        working-directory: ApagarTodo
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ApagarTodo-apk
+          path: ApagarTodo/app/build/outputs/apk/debug/app-debug.apk
