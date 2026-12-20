@@ -138,7 +138,11 @@ jobs:
                   sony("Sony TV", 0x01, 0x15),
                   rc5("Philips (toggle 0)", 0x00, 0x0C, 0),
                   rc5("Philips (toggle 1)", 0x00, 0x0C, 1),
+                  nec("Promethean OFF", 0x31, 0x91),
               )
+
+              /** Botón CONGELAR de los proyectores Promethean (PRM-35/45, UST-P1). */
+              val freeze: IrSignal = nec("Promethean CONGELAR", 0x31, 0x8E)
           }
           EOF_FILE
           mkdir -p $(dirname app/src/main/java/com/apagartodo/MainActivity.kt)
@@ -158,58 +162,81 @@ jobs:
           class MainActivity : Activity() {
 
               private var sending = false
+              private lateinit var status: TextView
+              private lateinit var buttons: List<Button>
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
 
                   val ir = getSystemService(Context.CONSUMER_IR_SERVICE) as? ConsumerIrManager
+                  val hasIr = ir?.hasIrEmitter() == true
 
-                  val status = TextView(this).apply {
+                  status = TextView(this).apply {
                       textSize = 16f
                       gravity = Gravity.CENTER
                       setPadding(48, 32, 48, 0)
-                      text = when {
-                          ir == null || !ir.hasIrEmitter() -> "Este móvil no tiene emisor infrarrojo."
-                          else -> "Apunta la parte superior del móvil al aparato y pulsa el botón."
+                      text = if (hasIr) "Apunta la parte superior del móvil al aparato y pulsa un botón."
+                      else "Este móvil no tiene emisor infrarrojo."
+                  }
+
+                  val off = makeButton("APAGAR TODO", "#D32F2F", 28f, hasIr) {
+                      run(ir!!, "Apagando...") {
+                          // Dos rondas separadas 1,5 s: los Promethean piden confirmar el apagado
+                          repeat(2) { round ->
+                              for (s in IrCodes.powerOff) {
+                                  try { ir.transmit(s.freq, s.pattern) } catch (_: Exception) {}
+                                  Thread.sleep(250)
+                              }
+                              if (round == 0) Thread.sleep(1500)
+                          }
                       }
                   }
 
-                  val button = Button(this).apply {
-                      text = "APAGAR TODO"
-                      textSize = 28f
-                      setTextColor(Color.WHITE)
-                      setBackgroundColor(Color.parseColor("#D32F2F"))
-                      isEnabled = ir?.hasIrEmitter() == true
-                      setOnClickListener {
-                          if (sending || ir == null) return@setOnClickListener
-                          sending = true
-                          isEnabled = false
-                          status.text = "Enviando..."
-                          Thread {
-                              // Se manda toda la lista dos veces para mayor fiabilidad
-                              repeat(2) {
-                                  for (s in IrCodes.powerOff) {
-                                      try { ir.transmit(s.freq, s.pattern) } catch (_: Exception) {}
-                                      Thread.sleep(250)
-                                  }
-                              }
-                              runOnUiThread {
-                                  status.text = "Hecho. Si no se apagó, vuelve a pulsar más cerca."
-                                  isEnabled = true
-                                  sending = false
-                              }
-                          }.start()
+                  val freeze = makeButton("CONGELAR", "#1976D2", 22f, hasIr) {
+                      run(ir!!, "Enviando congelar...") {
+                          val s = IrCodes.freeze
+                          repeat(2) {
+                              try { ir.transmit(s.freq, s.pattern) } catch (_: Exception) {}
+                              Thread.sleep(150)
+                          }
                       }
                   }
+                  buttons = listOf(off, freeze)
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
                       gravity = Gravity.CENTER
                       setPadding(48, 48, 48, 48)
-                      addView(button, LinearLayout.LayoutParams(-1, 0, 1f))
+                      addView(off, LinearLayout.LayoutParams(-1, 0, 2f))
+                      addView(freeze, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = 32 })
                       addView(status, LinearLayout.LayoutParams(-1, -2))
                   }
                   setContentView(root)
+              }
+
+              private fun makeButton(text: String, color: String, size: Float, enabled: Boolean, onClick: () -> Unit) =
+                  Button(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(Color.WHITE)
+                      setBackgroundColor(Color.parseColor(color))
+                      isEnabled = enabled
+                      setOnClickListener { onClick() }
+                  }
+
+              private fun run(ir: ConsumerIrManager, msg: String, work: () -> Unit) {
+                  if (sending) return
+                  sending = true
+                  buttons.forEach { it.isEnabled = false }
+                  status.text = msg
+                  Thread {
+                      work()
+                      runOnUiThread {
+                          status.text = "Hecho. Si no respondió, vuelve a pulsar más cerca."
+                          buttons.forEach { it.isEnabled = true }
+                          sending = false
+                      }
+                  }.start()
               }
           }
           EOF_FILE
